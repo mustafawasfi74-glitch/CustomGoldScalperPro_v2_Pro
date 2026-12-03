@@ -23,11 +23,17 @@ namespace cAlgo.Robots
         [Parameter("Basket Trail Keep %", DefaultValue = 70.0)]
         public double BasketTrailKeepPct { get; set; }
 
-        [Parameter("Hedge Trigger Loss ($)", DefaultValue = 2.00)]
-        public double HedgeTriggerLoss { get; set; }
+        [Parameter("Reverse Trigger Loss ($)", DefaultValue = 2.00)]
+        public double ReverseTriggerLoss { get; set; }
 
-        [Parameter("Hedge Close Profit ($)", DefaultValue = 1.00)]
-        public double HedgeCloseProfit { get; set; }
+        [Parameter("Basket Recovery TP ($)", DefaultValue = 1.50)]
+        public double BasketRecoveryTP { get; set; }
+
+        [Parameter("Max Hedge Steps", DefaultValue = 4, MinValue = 1)]
+        public int MaxHedgeSteps { get; set; }
+
+        [Parameter("Emergency Max Loss ($)", DefaultValue = 20.00)]
+        public double EmergencyMaxLoss { get; set; }
 
         [Parameter("Min ADX (No Chop)", DefaultValue = 18.0)]
         public double MinAdx { get; set; }
@@ -47,7 +53,6 @@ namespace cAlgo.Robots
         private const string TrendTag = "V2P_Trend", HedgeTag = "V2P_Hedge";
         private DateTime _lastTime = DateTime.MinValue;
         private double _peakBasketProfit = 0;
-        private bool _hedgeActive = false;
 
         protected override void OnStart()
         {
@@ -61,33 +66,72 @@ namespace cAlgo.Robots
         protected override void OnTick()
         {
             var trendPos = Positions.Where(p => p.Label == TrendTag).ToArray();
-            var hedgePos = Positions.Where(p => p.Label == HedgeTag).ToArray();
+            var hedgePos = Positions.Where(p => p.Label == HedgeTag).OrderBy(p => p.EntryTime).ToArray();
             var allPos = trendPos.Concat(hedgePos).ToArray();
 
             if (allPos.Length == 0)
             {
                 _peakBasketProfit = 0;
-                _hedgeActive = false;
             }
             else
             {
-                ManageBasket(trendPos, hedgePos, allPos);
+                ManageAllPositions(trendPos, hedgePos, allPos);
             }
 
             if (Time.Hour < StartHour || Time.Hour >= EndHour) return;
             if ((Symbol.Spread / Symbol.PipSize) > MaxSpread) return;
             if ((Time - _lastTime).TotalSeconds < 1) return;
-
             if (_adx1.ADX.LastValue < MinAdx) return;
 
-            if (!_hedgeActive && trendPos.Length < MaxTrendTrades)
+            // فتح صفقات الاتجاه السريعة فقط عندما لا تكون سلسلة الانعكاسات نشطة
+            if (hedgePos.Length == 0 && trendPos.Length < MaxTrendTrades)
             {
                 OpenTrendTrade(trendPos);
             }
         }
 
-        private void ManageBasket(Position[] trendPos, Position[] hedgePos, Position[] allPos)
+        private void ManageAllPositions(Position[] trendPos, Position[] hedgePos, Position[] allPos)
         {
+            double totalNet = allPos.Sum(p => p.NetProfit);
+
+            // صمام أمان الطوارئ لحماية الرصيد من الانهيار
+            if (totalNet <= -EmergencyMaxLoss)
+            {
+                CloseAll(allPos);
+                return;
+            }
+
+            // 1. إدارة سلسلة الانعكاسات المتبادلة (Ping-Pong Hedging)
+            if (hedgePos.Length > 0)
+            {
+                // إغلاق السلة كاملة بضغطة واحدة فور تحقيق ربح التسوية (+1.50$)
+                if (totalNet >= BasketRecoveryTP)
+                {
+                    CloseAll(allPos);
+                    return;
+                }
+
+                // فحص آخر صفقة معاكسة: إذا انعكس السعر عليها وخسرت 2 دولار، افتح صفقة عكسها فوراً!
+                var lastHedge = hedgePos.Last();
+                if (lastHedge.NetProfit <= -ReverseTriggerLoss && hedgePos.Length < MaxHedgeSteps && (Time - _lastTime).TotalSeconds >= 2)
+                {
+                    TradeType nextDir = lastHedge.TradeType == TradeType.Buy ? TradeType.Sell : TradeType.Buy;
+                    double buyLots = allPos.Where(p => p.TradeType == TradeType.Buy).Sum(p => Symbol.VolumeInUnitsToQuantity(p.VolumeInUnits));
+                    double sellLots = allPos.Where(p => p.TradeType == TradeType.Sell).Sum(p => Symbol.VolumeInUnitsToQuantity(p.VolumeInUnits));
+
+                    double netDiff = nextDir == TradeType.Buy ? Math.Max(0, sellLots - buyLots) : Math.Max(0, buyLots - sellLots);
+                    double nextLots = Math.Min(Math.Round(netDiff + BaseLots, 2), 0.40);
+
+                    if (nextLots >= 0.01)
+                    {
+                        var res = ExecuteMarketOrder(nextDir, SymbolName, Symbol.QuantityToVolumeInUnits(nextLots), HedgeTag);
+                        if (res.IsSuccessful) _lastTime = Time;
+                    }
+                }
+                return;
+            }
+
+            // 2. إدارة صفقات الاتجاه العادية قبل تفعيل الانعكاس
             foreach (var p in trendPos)
             {
                 if (p.NetProfit >= SingleTP)
@@ -95,17 +139,6 @@ namespace cAlgo.Robots
                     ClosePosition(p);
                     return;
                 }
-            }
-
-            double totalNet = allPos.Sum(p => p.NetProfit);
-
-            if (_hedgeActive)
-            {
-                if (totalNet >= HedgeCloseProfit)
-                {
-                    CloseAll(allPos);
-                }
-                return;
             }
 
             if (totalNet > _peakBasketProfit)
@@ -132,21 +165,18 @@ namespace cAlgo.Robots
                 }
             }
 
-            if (trendPos.Length > 0 && totalNet <= -HedgeTriggerLoss)
+            // تفعيل أول صفقة معاكسة عند خسارة السلة الأساسية -2.00$
+            if (trendPos.Length > 0 && totalNet <= -ReverseTriggerLoss)
             {
                 bool isBuyBasket = trendPos[0].TradeType == TradeType.Buy;
-                TradeType hedgeDir = isBuyBasket ? TradeType.Sell : TradeType.Buy;
+                TradeType firstHedgeDir = isBuyBasket ? TradeType.Sell : TradeType.Buy;
                 double totalTrendLots = trendPos.Sum(p => Symbol.VolumeInUnitsToQuantity(p.VolumeInUnits));
-                double hedgeLots = Math.Min(Math.Round(totalTrendLots * 1.25, 2), 0.50);
+                double hedgeLots = Math.Min(Math.Round(totalTrendLots + BaseLots, 2), 0.30);
 
                 if (hedgeLots >= 0.01)
                 {
-                    var res = ExecuteMarketOrder(hedgeDir, SymbolName, Symbol.QuantityToVolumeInUnits(hedgeLots), HedgeTag);
-                    if (res.IsSuccessful)
-                    {
-                        _hedgeActive = true;
-                        _lastTime = Time;
-                    }
+                    var res = ExecuteMarketOrder(firstHedgeDir, SymbolName, Symbol.QuantityToVolumeInUnits(hedgeLots), HedgeTag);
+                    if (res.IsSuccessful) _lastTime = Time;
                 }
             }
         }
@@ -181,7 +211,6 @@ namespace cAlgo.Robots
             foreach (var p in positions)
                 ClosePosition(p);
             _peakBasketProfit = 0;
-            _hedgeActive = false;
         }
     }
 }
